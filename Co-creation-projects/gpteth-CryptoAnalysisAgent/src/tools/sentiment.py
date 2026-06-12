@@ -5,9 +5,13 @@
 数据源: Alternative.me (恐惧贪婪), Binance (资金费率)
 """
 
+import random
+
 import requests
 from typing import Dict, Any, List
 from hello_agents.tools import Tool, ToolParameter
+
+from .market_data import get_fear_greed, get_funding_rates, get_ticker_24h
 
 
 class FearGreedTool(Tool):
@@ -28,12 +32,8 @@ class FearGreedTool(Tool):
         days = parameters.get("days", 7)
 
         try:
-            # 从 Alternative.me 获取恐惧贪婪指数
-            url = "https://api.alternative.me/fng/"
-            params = {"limit": min(days, 30), "format": "json"}
-            response = requests.get(url, params=params, timeout=10)
-            response.raise_for_status()
-            data = response.json()
+            # 从 Alternative.me 获取恐惧贪婪指数 (走共享缓存)
+            data = get_fear_greed(days)
 
             if "data" not in data:
                 return "获取恐惧贪婪指数失败: API 返回数据格式异常"
@@ -165,12 +165,8 @@ class FundingRateTool(Tool):
             symbol += "USDT"
 
         try:
-            # 从 Binance 获取资金费率
-            url = "https://fapi.binance.com/fapi/v1/fundingRate"
-            params = {"symbol": symbol, "limit": 10}
-            response = requests.get(url, params=params, timeout=10)
-            response.raise_for_status()
-            data = response.json()
+            # 从 Binance 获取资金费率 (走共享缓存)
+            data = get_funding_rates(symbol, limit=10)
 
             if not data:
                 return f"未找到 {symbol} 的资金费率数据"
@@ -311,18 +307,12 @@ class SocialSentimentTool(Tool):
             return f"获取社交情绪数据失败: {str(e)}"
 
     def _estimate_social_sentiment(self, symbol: str) -> dict:
-        """基于市场数据估算社交情绪"""
-        import random
-
+        """基于市场数据估算社交情绪 (ticker 数据走共享缓存)"""
         try:
-            url = "https://api.binance.com/api/v3/ticker/24hr"
-            response = requests.get(url, params={"symbol": f"{symbol}USDT"}, timeout=5)
-            ticker = response.json()
+            ticker = get_ticker_24h(symbol)
             price_change = float(ticker.get("priceChangePercent", 0))
-            volume_change = float(ticker.get("quoteVolume", 0))
         except Exception:
             price_change = 0
-            volume_change = 0
 
         # 基于价格变化估算社交情绪
         if price_change > 5:

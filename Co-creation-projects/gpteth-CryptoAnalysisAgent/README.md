@@ -29,9 +29,9 @@ CryptoAnalysisAgent 是一个面向加密货币交易场景的多智能体分析
         ▼
 ┌─────────────────────────┐
 │   Coordinator Agent     │  ← 任务分发与结果汇总
-│   (Plan-and-Solve)      │
+│   (Plan-and-Solve)      │  ← run_full_analysis 并行调用三位分析师
 └─────────┬───────────────┘
-          │
+          │ (并行执行)
     ┌─────┼─────────────┐
     ▼     ▼             ▼
 ┌───────┐ ┌──────────┐ ┌──────────┐
@@ -45,8 +45,20 @@ CryptoAnalysisAgent 是一个面向加密货币交易场景的多智能体分析
 │K线数据│ │链上指标  │ │恐惧贪婪  │
 │技术指标│ │巨鲸动向  │ │社交热度  │
 │形态识别│ │资金流向  │ │新闻情绪  │
-└───────┘ └──────────┘ └──────────┘
+└───┬───┘ └────┬─────┘ └────┬─────┘
+    └──────────┼─────────────┘
+               ▼
+┌─────────────────────────────────┐
+│  market_data 共享数据访问层      │
+│  Session 连接复用 + TTL 缓存     │
+│  + 自动重试 (Binance/Alt.me)     │
+└─────────────────────────────────┘
 ```
+
+**性能设计**:
+- **并行子 Agent**: Coordinator 的 `run_full_analysis` 工具用线程池同时运行三位分析师，综合分析耗时从三者之和降为最慢的一个
+- **共享数据层**: 所有工具的 HTTP 请求经过 `market_data` 模块——连接复用、60s TTL 缓存（一轮分析中同一份 K 线/ticker 只请求一次）、网络抖动自动重试
+- **向量化计算**: EMA/MACD/支撑阻力位识别均为 numpy/pandas 向量化实现，MACD 一次计算完整序列
 
 ## ✨ 核心功能
 
@@ -153,6 +165,45 @@ result = coordinator.run("对比 BTC 和 SOL 近期的链上资金流向")
 ⚠️ 免责声明: 以上分析仅供参考，不构成投资建议。加密货币市场波动剧烈，请根据自身风险承受能力做出决策。
 ```
 
+## 📏 Agent 考核体系
+
+项目内置 `src/evaluation/` 评估模块，对 Agent 输出做自动化考核（设计对应 Hello-Agents 第十二章的评估框架）:
+
+| 指标 | 方法 | 实现 |
+|---|---|---|
+| 结构合规率 | 规则 | 报告是否包含模板要求的 8 个章节与免责声明 |
+| 条件化建议 | 规则 | 检测"必涨/稳赚"等绝对化表述，统计条件化表述数量 |
+| 数据真实性 | 规则 | 报告中的价格/百分比能否在工具原始返回中溯源（反幻觉抽查） |
+| 端到端延迟 | 埋点 | `timed_run()` 统计耗时 |
+| 工具调用效率 | 埋点 | HTTP 请求数、缓存命中率、各工具调用次数 |
+| 语义质量 | LLM Judge | 评审 Agent 按矛盾信号处理/条件化/风险意识/事实判断分离/可执行性五维打分 |
+
+```python
+from src.evaluation import evaluate_report, format_evaluation, ToolCallCounter, timed_run
+
+counter = ToolCallCounter()
+coordinator = create_coordinator(llm=llm, tool_counter=counter)
+report, metrics = timed_run(coordinator, "分析 BTC")
+
+print(format_evaluation(evaluate_report(report, tool_outputs=counter.outputs)))
+```
+
+详见 `main.ipynb` Part 4.5。
+
+### 信号留痕与历史胜率 (Track Record)
+
+每次综合分析可自动归档为一条信号（币种、方向判断、信号时刻价格），到期后用 Binance 真实历史 K 线核算对错，积累可对外展示的胜率统计——商业化所需"可验证效果记录"的数据基础:
+
+```python
+from src.evaluation import record_signal, update_outcomes, summarize_signals, format_signal_summary
+
+record_signal("BTC", comprehensive_report)   # 分析后归档 (方向自动提取)
+update_outcomes()                            # 每天运行一次，核算到期信号
+print(format_signal_summary(summarize_signals()))  # 24h/7d 胜率、分币种统计
+```
+
+信号存储于 `outputs/signals.jsonl`（追加写、可审计）。详见 `main.ipynb` Part 4.6。
+
 ## 🎯 项目亮点
 
 - **实战驱动**: 设计理念来源于 NOFXi 真实交易系统的架构经验
@@ -186,10 +237,11 @@ result = coordinator.run("对比 BTC 和 SOL 近期的链上资金流向")
 ## 🔮 未来计划
 
 - [ ] 接入更多链上数据源（Glassnode、Dune Analytics）
-- [ ] 添加回测模块，验证分析信号的历史表现
+- [x] 信号留痕与胜率核算（`src/evaluation/signal_ledger.py`，回测模块的数据基础）
 - [ ] 支持定时分析，生成每日/每周报告
 - [ ] 集成 MCP 协议，支持与其他 Agent 系统互操作
-- [ ] 添加 Reflection 机制，让 Agent 自我评估分析质量
+- [x] 添加质量评估机制（规则化考核 + LLM Judge，见 `src/evaluation/`）
+- [ ] 用 HelloAgents 内置的 BFCL 评估器测三个子 Agent 的工具调用准确率
 
 ## 👤 作者
 

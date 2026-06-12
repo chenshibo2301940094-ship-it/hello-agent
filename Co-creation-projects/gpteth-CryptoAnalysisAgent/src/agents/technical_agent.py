@@ -39,19 +39,27 @@ TECHNICAL_AGENT_PROMPT = """你是一位专业的加密货币技术分析师。�
 - 不同时间周期可能给出矛盾信号，需要说明
 - 所有结论都应该是条件化的，而非绝对的
 - 你只负责技术面分析，不涉及基本面和情绪面
+- 报告中的所有价格和指标数值必须来自工具返回结果，严禁凭记忆编造数字
 """
 
 
-def create_technical_agent(llm: HelloAgentsLLM = None) -> SimpleAgent:
-    """创建技术分析 Agent"""
+def create_technical_agent(llm: HelloAgentsLLM = None, tool_counter=None) -> SimpleAgent:
+    """创建技术分析 Agent
+
+    Args:
+        llm: LLM 实例
+        tool_counter: 可选的 evaluation.ToolCallCounter，用于考核时统计工具调用
+    """
     if llm is None:
         llm = HelloAgentsLLM()
 
     # 创建工具注册表
+    tools = [KlineFetchTool(), TechnicalIndicatorTool(), SupportResistanceTool()]
+    if tool_counter is not None:
+        tool_counter.instrument(*tools)
     tool_registry = ToolRegistry()
-    tool_registry.register_tool(KlineFetchTool())
-    tool_registry.register_tool(TechnicalIndicatorTool())
-    tool_registry.register_tool(SupportResistanceTool())
+    for tool in tools:
+        tool_registry.register_tool(tool)
 
     # 创建 Agent
     agent = SimpleAgent(

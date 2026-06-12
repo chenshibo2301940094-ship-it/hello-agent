@@ -2,7 +2,8 @@
 技术分析工具集
 
 提供 K 线数据获取、技术指标计算、支撑阻力位识别等能力。
-数据源: Binance 公开 API (无需 API Key)
+数据源: Binance 公开 API (无需 API Key)，经由 market_data 共享缓存层访问，
+同一轮分析中多个工具复用同一份 K 线数据，不重复请求。
 """
 
 import requests
@@ -10,6 +11,16 @@ import numpy as np
 import pandas as pd
 from typing import Dict, Any, List
 from hello_agents.tools import Tool, ToolParameter
+
+from .market_data import get_klines
+
+
+def _parse_ohlcv(data: List[list]):
+    """将 Binance K 线原始数据解析为 numpy 数组 (times, opens, highs, lows, closes, volumes)"""
+    arr = np.asarray(data, dtype=object)
+    times = arr[:, 0].astype(np.int64)
+    ohlcv = arr[:, 1:6].astype(np.float64)
+    return times, ohlcv[:, 0], ohlcv[:, 1], ohlcv[:, 2], ohlcv[:, 3], ohlcv[:, 4]
 
 
 class KlineFetchTool(Tool):
@@ -31,49 +42,27 @@ class KlineFetchTool(Tool):
         limit = min(parameters.get("limit", 50), 100)
 
         try:
-            url = "https://api.binance.com/api/v3/klines"
-            params = {
-                "symbol": symbol,
-                "interval": interval,
-                "limit": limit
-            }
-            response = requests.get(url, params=params, timeout=10)
-            response.raise_for_status()
-            data = response.json()
+            # 统一按 100 根拉取再截取，使同一轮分析中的三个技术工具命中同一份缓存
+            data = get_klines(symbol, interval, 100)[-limit:]
+            times, opens, highs, lows, closes, volumes = _parse_ohlcv(data)
 
-            # 解析 K 线数据
-            klines = []
-            for k in data:
-                klines.append({
-                    "time": pd.Timestamp(k[0], unit='ms').strftime('%Y-%m-%d %H:%M'),
-                    "open": float(k[1]),
-                    "high": float(k[2]),
-                    "low": float(k[3]),
-                    "close": float(k[4]),
-                    "volume": float(k[5]),
-                })
-
-            # 生成摘要
-            df = pd.DataFrame(klines)
-            current_price = df['close'].iloc[-1]
-            price_change = (df['close'].iloc[-1] - df['close'].iloc[0]) / df['close'].iloc[0] * 100
-            high = df['high'].max()
-            low = df['low'].min()
-            avg_volume = df['volume'].mean()
+            current_price = closes[-1]
+            price_change = (closes[-1] - closes[0]) / closes[0] * 100
 
             summary = (
                 f"## {symbol} K线数据 ({interval}, 最近{limit}根)\n\n"
                 f"- 当前价格: ${current_price:,.2f}\n"
                 f"- 区间涨跌: {price_change:+.2f}%\n"
-                f"- 最高价: ${high:,.2f}\n"
-                f"- 最低价: ${low:,.2f}\n"
-                f"- 平均成交量: {avg_volume:,.0f}\n\n"
+                f"- 最高价: ${highs.max():,.2f}\n"
+                f"- 最低价: ${lows.min():,.2f}\n"
+                f"- 平均成交量: {volumes.mean():,.0f}\n\n"
                 f"### 最近5根K线\n"
             )
 
-            for _, row in df.tail(5).iterrows():
-                change = "🟢" if row['close'] >= row['open'] else "🔴"
-                summary += f"- {change} {row['time']} | O:{row['open']:,.2f} H:{row['high']:,.2f} L:{row['low']:,.2f} C:{row['close']:,.2f} V:{row['volume']:,.0f}\n"
+            for i in range(max(0, len(closes) - 5), len(closes)):
+                change = "🟢" if closes[i] >= opens[i] else "🔴"
+                ts = pd.Timestamp(times[i], unit='ms').strftime('%Y-%m-%d %H:%M')
+                summary += f"- {change} {ts} | O:{opens[i]:,.2f} H:{highs[i]:,.2f} L:{lows[i]:,.2f} C:{closes[i]:,.2f} V:{volumes[i]:,.0f}\n"
 
             return summary
 
@@ -125,16 +114,9 @@ class TechnicalIndicatorTool(Tool):
         indicators = parameters.get("indicators", ["ema", "rsi", "macd", "boll"])
 
         try:
-            # 获取足够的 K 线数据用于计算
-            url = "https://api.binance.com/api/v3/klines"
-            params = {"symbol": symbol, "interval": interval, "limit": 100}
-            response = requests.get(url, params=params, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-
-            closes = np.array([float(k[4]) for k in data])
-            highs = np.array([float(k[2]) for k in data])
-            lows = np.array([float(k[3]) for k in data])
+            # 获取足够的 K 线数据用于计算 (与其他工具共享缓存)
+            data = get_klines(symbol, interval, 100)
+            _, _, highs, lows, closes, _ = _parse_ohlcv(data)
             current_price = closes[-1]
 
             result = f"## {symbol} 技术指标 ({interval})\n\n"
@@ -158,11 +140,12 @@ class TechnicalIndicatorTool(Tool):
                 result += f"### RSI\n"
                 result += f"- RSI(14): {rsi14:.1f} ({rsi_status})\n\n"
 
-            # MACD
+            # MACD (一次计算完整序列，当前值与前一根直接比较，避免重复全量计算)
             if "macd" in indicators:
-                macd_line, signal_line, histogram = self._macd(closes)
+                macd_series, signal_series, hist_series = self._macd(closes)
+                macd_line, signal_line, histogram = macd_series[-1], signal_series[-1], hist_series[-1]
                 macd_cross = "金叉 🟢" if macd_line > signal_line else "死叉 🔴"
-                hist_trend = "动能增强" if abs(histogram) > abs(self._macd(closes[:-1])[2]) else "动能减弱"
+                hist_trend = "动能增强" if abs(histogram) > abs(hist_series[-2]) else "动能减弱"
                 result += f"### MACD\n"
                 result += f"- MACD线: {macd_line:.2f}\n"
                 result += f"- 信号线: {signal_line:.2f}\n"
@@ -196,13 +179,9 @@ class TechnicalIndicatorTool(Tool):
             return f"计算指标出错: {str(e)}"
 
     def _ema(self, data: np.ndarray, period: int) -> np.ndarray:
-        """计算指数移动平均"""
-        multiplier = 2 / (period + 1)
-        ema = np.zeros_like(data)
-        ema[0] = data[0]
-        for i in range(1, len(data)):
-            ema[i] = (data[i] - ema[i-1]) * multiplier + ema[i-1]
-        return ema
+        """计算指数移动平均 (向量化实现，与逐元素递推等价)"""
+        alpha = 2 / (period + 1)
+        return pd.Series(data).ewm(alpha=alpha, adjust=False).mean().to_numpy()
 
     def _rsi(self, data: np.ndarray, period: int = 14) -> float:
         """计算 RSI"""
@@ -219,13 +198,11 @@ class TechnicalIndicatorTool(Tool):
         return 100 - (100 / (1 + rs))
 
     def _macd(self, data: np.ndarray):
-        """计算 MACD"""
-        ema12 = self._ema(data, 12)
-        ema26 = self._ema(data, 26)
-        macd_line = ema12[-1] - ema26[-1]
-        signal = self._ema(ema12 - ema26, 9)[-1]
-        histogram = macd_line - signal
-        return macd_line, signal, histogram
+        """计算 MACD，返回 (macd_line, signal_line, histogram) 三个完整序列"""
+        macd_line = self._ema(data, 12) - self._ema(data, 26)
+        signal_line = self._ema(macd_line, 9)
+        histogram = macd_line - signal_line
+        return macd_line, signal_line, histogram
 
     def _bollinger(self, data: np.ndarray, period: int = 20):
         """计算布林带"""
@@ -286,29 +263,18 @@ class SupportResistanceTool(Tool):
         interval = parameters.get("interval", "4h")
 
         try:
-            url = "https://api.binance.com/api/v3/klines"
-            params = {"symbol": symbol, "interval": interval, "limit": 100}
-            response = requests.get(url, params=params, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-
-            highs = [float(k[2]) for k in data]
-            lows = [float(k[3]) for k in data]
-            closes = [float(k[4]) for k in data]
+            data = get_klines(symbol, interval, 100)
+            _, _, highs, lows, closes, _ = _parse_ohlcv(data)
             current_price = closes[-1]
 
-            # 找局部高点和低点
-            resistance_levels = []
-            support_levels = []
+            # 找局部高点和低点 (向量化: 比较中心点与前后各2根K线)
+            h = highs[2:-2]
+            is_peak = (h > highs[1:-3]) & (h > highs[:-4]) & (h > highs[3:-1]) & (h > highs[4:])
+            resistance_levels = h[is_peak].tolist()
 
-            for i in range(2, len(highs) - 2):
-                if highs[i] > highs[i-1] and highs[i] > highs[i-2] and \
-                   highs[i] > highs[i+1] and highs[i] > highs[i+2]:
-                    resistance_levels.append(highs[i])
-
-                if lows[i] < lows[i-1] and lows[i] < lows[i-2] and \
-                   lows[i] < lows[i+1] and lows[i] < lows[i+2]:
-                    support_levels.append(lows[i])
+            l = lows[2:-2]
+            is_trough = (l < lows[1:-3]) & (l < lows[:-4]) & (l < lows[3:-1]) & (l < lows[4:])
+            support_levels = l[is_trough].tolist()
 
             # 聚类合并相近的价位 (差距小于 1%)
             resistance_levels = self._cluster_levels(resistance_levels, current_price)

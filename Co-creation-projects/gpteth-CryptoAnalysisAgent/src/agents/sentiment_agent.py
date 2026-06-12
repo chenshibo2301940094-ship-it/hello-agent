@@ -47,19 +47,27 @@ SENTIMENT_AGENT_PROMPT = """你是一位专业的加密货币市场情绪分析�
 - 情绪指标不能精确定时，只能提示风险区域
 - 你只负责情绪面分析，不涉及技术面和链上面
 - 情绪分析的价值在于风险管理，而非精确预测
+- 报告中的所有数值必须来自工具返回结果，严禁凭记忆编造数字
 """
 
 
-def create_sentiment_agent(llm: HelloAgentsLLM = None) -> SimpleAgent:
-    """创建情绪分析 Agent"""
+def create_sentiment_agent(llm: HelloAgentsLLM = None, tool_counter=None) -> SimpleAgent:
+    """创建情绪分析 Agent
+
+    Args:
+        llm: LLM 实例
+        tool_counter: 可选的 evaluation.ToolCallCounter，用于考核时统计工具调用
+    """
     if llm is None:
         llm = HelloAgentsLLM()
 
     # 创建工具注册表
+    tools = [FearGreedTool(), FundingRateTool(), SocialSentimentTool()]
+    if tool_counter is not None:
+        tool_counter.instrument(*tools)
     tool_registry = ToolRegistry()
-    tool_registry.register_tool(FearGreedTool())
-    tool_registry.register_tool(FundingRateTool())
-    tool_registry.register_tool(SocialSentimentTool())
+    for tool in tools:
+        tool_registry.register_tool(tool)
 
     # 创建 Agent
     agent = SimpleAgent(

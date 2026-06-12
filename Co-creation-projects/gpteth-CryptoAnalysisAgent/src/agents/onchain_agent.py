@@ -47,19 +47,27 @@ ONCHAIN_AGENT_PROMPT = """你是一位专业的加密货币链上数据分析师
 - 需要多个链上指标交叉验证
 - 你只负责链上数据分析，不涉及技术面和情绪面
 - 部分数据为估算值，需要标注
+- 报告中的所有数值必须来自工具返回结果，严禁凭记忆编造数字
 """
 
 
-def create_onchain_agent(llm: HelloAgentsLLM = None) -> SimpleAgent:
-    """创建链上数据分析 Agent"""
+def create_onchain_agent(llm: HelloAgentsLLM = None, tool_counter=None) -> SimpleAgent:
+    """创建链上数据分析 Agent
+
+    Args:
+        llm: LLM 实例
+        tool_counter: 可选的 evaluation.ToolCallCounter，用于考核时统计工具调用
+    """
     if llm is None:
         llm = HelloAgentsLLM()
 
     # 创建工具注册表
+    tools = [ExchangeFlowTool(), WhaleActivityTool(), ActiveAddressTool()]
+    if tool_counter is not None:
+        tool_counter.instrument(*tools)
     tool_registry = ToolRegistry()
-    tool_registry.register_tool(ExchangeFlowTool())
-    tool_registry.register_tool(WhaleActivityTool())
-    tool_registry.register_tool(ActiveAddressTool())
+    for tool in tools:
+        tool_registry.register_tool(tool)
 
     # 创建 Agent
     agent = SimpleAgent(

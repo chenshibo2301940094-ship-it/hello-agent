@@ -5,6 +5,8 @@
 负责任务分发、结果汇总、矛盾信号识别、最终建议生成。
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 from hello_agents import SimpleAgent, HelloAgentsLLM, ToolRegistry
 from hello_agents.tools import Tool, ToolParameter
 from typing import Dict, Any, List
@@ -24,10 +26,11 @@ COORDINATOR_PROMPT = """你是一位资深的加密货币投资顾问，负责�
 ## 工作流程 (Plan-and-Solve)
 
 Step 1: 理解用户需求，确定分析标的和关注点
-Step 2: 调用技术分析师，获取技术面分析
-Step 3: 调用链上分析师，获取链上面分析
-Step 4: 调用情绪分析师，获取情绪面分析
-Step 5: 综合三个维度，生成最终报告
+Step 2: 获取各维度分析
+   - 需要完整的多维度分析时，优先调用 run_full_analysis 工具，
+     它会并行调用技术、链上、情绪三位分析师，一次返回全部结果（最快）
+   - 只需要单一维度时，调用对应的 ask_*_analyst 工具
+Step 3: 综合各维度结果，生成最终报告
 
 ## 综合报告格式
 
@@ -66,11 +69,12 @@ Step 5: 综合三个维度，生成最终报告
 
 ## 重要原则
 
-1. **不做绝对预测**: 所有建议必须是条件化的
+1. **不做绝对预测**: 所有建议必须是条件化的，禁止使用"必然""一定会""稳赚"等绝对化表述
 2. **标注不确定性**: 当信号矛盾时，明确说明
 3. **风险优先**: 先讲风险，再讲机会
 4. **区分事实和判断**: 数据是事实，结论是判断
 5. **尊重用户自主权**: 提供信息和框架，让用户自己决策
+6. **数据可溯源**: 报告中的所有价格、指标数值必须来自分析师的返回结果，严禁凭记忆编造任何数字
 """
 
 
@@ -112,11 +116,63 @@ class SubAgentTool(Tool):
         ]
 
 
+class FullAnalysisTool(Tool):
+    """并行综合分析工具 - 同时调用三位分析师，显著缩短整体分析耗时
+
+    三个子 Agent 相互独立 (各自的 LLM 推理 + 数据获取互不依赖)，
+    串行调用时总耗时是三者之和，并行后约等于最慢的一个。
+    """
+
+    def __init__(self, technical_agent: SimpleAgent, onchain_agent: SimpleAgent,
+                 sentiment_agent: SimpleAgent):
+        self._analysts = {
+            "technical": (technical_agent, "技术面"),
+            "onchain": (onchain_agent, "链上面"),
+            "sentiment": (sentiment_agent, "情绪面"),
+        }
+        super().__init__(
+            name="run_full_analysis",
+            description=(
+                "并行调用技术分析师、链上分析师和情绪分析师，"
+                "一次性获取三个维度的完整分析结果。"
+                "需要综合分析时优先使用此工具，比逐个调用快得多。"
+            )
+        )
+
+    def run(self, parameters: Dict[str, Any]) -> str:
+        query = parameters.get("query", "")
+        if not query:
+            return "错误: 请提供分析请求内容"
+
+        def run_analyst(key: str) -> str:
+            agent, label = self._analysts[key]
+            try:
+                return f"## {label}分析师报告\n\n{agent.run(query)}"
+            except Exception as e:
+                return f"## {label}分析师报告\n\n执行失败: {e}"
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            reports = list(executor.map(run_analyst, self._analysts.keys()))
+
+        return "\n\n---\n\n".join(reports)
+
+    def get_parameters(self) -> List[ToolParameter]:
+        return [
+            ToolParameter(
+                name="query",
+                type="string",
+                description="分析请求内容，将同时发送给三位分析师，例如: 分析 BTC 当前的市场状况",
+                required=True
+            ),
+        ]
+
+
 def create_coordinator(
     technical_agent: SimpleAgent = None,
     onchain_agent: SimpleAgent = None,
     sentiment_agent: SimpleAgent = None,
     llm: HelloAgentsLLM = None,
+    tool_counter=None,
 ) -> SimpleAgent:
     """
     创建综合分析协调 Agent
@@ -126,6 +182,8 @@ def create_coordinator(
         onchain_agent: 链上分析 Agent (可选，不传则自动创建)
         sentiment_agent: 情绪分析 Agent (可选，不传则自动创建)
         llm: LLM 实例 (可选，不传则使用默认配置)
+        tool_counter: 可选的 evaluation.ToolCallCounter，
+            自动创建子 Agent 时为其工具挂上调用统计 (用于考核)
     """
     if llm is None:
         llm = HelloAgentsLLM()
@@ -133,18 +191,23 @@ def create_coordinator(
     # 如果未提供子 Agent，则自动创建
     if technical_agent is None:
         from .technical_agent import create_technical_agent
-        technical_agent = create_technical_agent(llm)
+        technical_agent = create_technical_agent(llm, tool_counter=tool_counter)
 
     if onchain_agent is None:
         from .onchain_agent import create_onchain_agent
-        onchain_agent = create_onchain_agent(llm)
+        onchain_agent = create_onchain_agent(llm, tool_counter=tool_counter)
 
     if sentiment_agent is None:
         from .sentiment_agent import create_sentiment_agent
-        sentiment_agent = create_sentiment_agent(llm)
+        sentiment_agent = create_sentiment_agent(llm, tool_counter=tool_counter)
 
     # 创建工具注册表，将子 Agent 包装为工具
+    # run_full_analysis 并行调用三位分析师 (综合分析场景)
+    # ask_*_analyst 单独调用某一位 (定向分析场景)
     tool_registry = ToolRegistry()
+    tool_registry.register_tool(
+        FullAnalysisTool(technical_agent, onchain_agent, sentiment_agent)
+    )
     tool_registry.register_tool(SubAgentTool(technical_agent, "technical"))
     tool_registry.register_tool(SubAgentTool(onchain_agent, "onchain"))
     tool_registry.register_tool(SubAgentTool(sentiment_agent, "sentiment"))

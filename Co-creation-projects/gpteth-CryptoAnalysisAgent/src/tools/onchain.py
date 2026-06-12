@@ -6,10 +6,11 @@
 实际部署时可替换为 Glassnode / CoinGlass / Dune Analytics 等数据源。
 """
 
-import requests
 import random
 from typing import Dict, Any, List
 from hello_agents.tools import Tool, ToolParameter
+
+from .market_data import get_ticker_24h
 
 
 class ExchangeFlowTool(Tool):
@@ -57,11 +58,9 @@ class ExchangeFlowTool(Tool):
 
     def _estimate_exchange_flow(self, symbol: str, period: str) -> dict:
         """基于公开市场数据估算资金流向"""
-        # 获取价格变化来辅助估算
+        # 获取价格变化来辅助估算 (ticker 数据走共享缓存，与其他链上/情绪工具复用)
         try:
-            url = "https://api.binance.com/api/v3/ticker/24hr"
-            response = requests.get(url, params={"symbol": f"{symbol}USDT"}, timeout=5)
-            ticker = response.json()
+            ticker = get_ticker_24h(symbol)
             price_change_pct = float(ticker.get("priceChangePercent", 0))
             volume = float(ticker.get("quoteVolume", 0))
         except Exception:
@@ -174,9 +173,7 @@ class WhaleActivityTool(Tool):
     def _estimate_whale_activity(self, symbol: str) -> dict:
         """估算巨鲸活动（实际应接入 Whale Alert 等服务）"""
         try:
-            url = "https://api.binance.com/api/v3/ticker/24hr"
-            response = requests.get(url, params={"symbol": f"{symbol}USDT"}, timeout=5)
-            ticker = response.json()
+            ticker = get_ticker_24h(symbol)
             price_change = float(ticker.get("priceChangePercent", 0))
             volume = float(ticker.get("quoteVolume", 0))
             current_price = float(ticker.get("lastPrice", 0))
