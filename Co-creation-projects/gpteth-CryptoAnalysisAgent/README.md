@@ -116,6 +116,24 @@ cp .env.example .env
 
 ### 运行项目
 
+**方式一: 命令行 (推荐，适合生产/定时运行)**
+
+```bash
+python analyze.py BTC              # 完整分析: 报告 + 质量门禁 + 归档信号
+python analyze.py BTC ETH SOL      # 批量分析
+python analyze.py --settle         # 核算到期信号，打印历史胜率
+python analyze.py BTC --judge      # 额外执行 LLM Judge 语义评审
+```
+
+报告（含考核结果与性能指标）保存到 `outputs/reports/`；通过质量门禁的分析自动归档为信号。配合 crontab 可实现每日定时报告:
+
+```cron
+0 9 * * *  cd /path/to/project && python analyze.py BTC ETH
+0 10 * * * cd /path/to/project && python analyze.py --settle
+```
+
+**方式二: Jupyter (适合学习/交互探索)**
+
 ```bash
 jupyter lab
 # 打开 main.ipynb 运行所有 cell
@@ -238,7 +256,7 @@ print(format_signal_summary(summarize_signals()))  # 24h/7d 胜率、分币种�
 
 - [ ] 接入更多链上数据源（Glassnode、Dune Analytics）
 - [x] 信号留痕与胜率核算（`src/evaluation/signal_ledger.py`，回测模块的数据基础）
-- [ ] 支持定时分析，生成每日/每周报告
+- [x] 支持定时分析（`analyze.py` CLI + crontab，含质量门禁与信号归档）
 - [ ] 集成 MCP 协议，支持与其他 Agent 系统互操作
 - [x] 添加质量评估机制（规则化考核 + LLM Judge，见 `src/evaluation/`）
 - [ ] 用 HelloAgents 内置的 BFCL 评估器测三个子 Agent 的工具调用准确率
