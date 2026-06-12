@@ -59,6 +59,7 @@ CryptoAnalysisAgent 是一个面向加密货币交易场景的多智能体分析
 - **并行子 Agent**: Coordinator 的 `run_full_analysis` 工具用线程池同时运行三位分析师，综合分析耗时从三者之和降为最慢的一个
 - **共享数据层**: 所有工具的 HTTP 请求经过 `market_data` 模块——连接复用、60s TTL 缓存（一轮分析中同一份 K 线/ticker 只请求一次）、网络抖动自动重试
 - **向量化计算**: EMA/MACD/支撑阻力位识别均为 numpy/pandas 向量化实现，MACD 一次计算完整序列
+- **模型分级路由**: 子 Agent 的数据整理用小模型、Coordinator 的综合判断用强模型，在 `.env` 设置 `LLM_SUB_MODEL_ID`（如 Qwen2.5-7B）即可启用，显著降低单次分析的 Token 成本
 
 ## ✨ 核心功能
 

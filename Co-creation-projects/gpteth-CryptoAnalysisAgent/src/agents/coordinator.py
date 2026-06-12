@@ -5,6 +5,7 @@
 负责任务分发、结果汇总、矛盾信号识别、最终建议生成。
 """
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 from hello_agents import SimpleAgent, HelloAgentsLLM, ToolRegistry
@@ -167,11 +168,30 @@ class FullAnalysisTool(Tool):
         ]
 
 
+def _resolve_sub_llm(llm: HelloAgentsLLM, sub_llm) -> HelloAgentsLLM:
+    """解析子 Agent 使用的 LLM (模型分级路由)
+
+    优先级: 显式传入的 sub_llm > 环境变量 LLM_SUB_MODEL_ID > 与协调员同款。
+    子 Agent 的工作以数据整理为主，用更便宜的小模型即可，
+    把强模型留给 Coordinator 的综合判断——显著降低单次分析成本。
+    """
+    if sub_llm is not None:
+        return sub_llm
+    sub_model = os.getenv("LLM_SUB_MODEL_ID")
+    if sub_model:
+        try:
+            return HelloAgentsLLM(model=sub_model)
+        except Exception as e:
+            print(f"⚠️ 创建子 Agent 模型 {sub_model} 失败，回退为主模型: {e}")
+    return llm
+
+
 def create_coordinator(
     technical_agent: SimpleAgent = None,
     onchain_agent: SimpleAgent = None,
     sentiment_agent: SimpleAgent = None,
     llm: HelloAgentsLLM = None,
+    sub_llm: HelloAgentsLLM = None,
     tool_counter=None,
 ) -> SimpleAgent:
     """
@@ -181,25 +201,30 @@ def create_coordinator(
         technical_agent: 技术分析 Agent (可选，不传则自动创建)
         onchain_agent: 链上分析 Agent (可选，不传则自动创建)
         sentiment_agent: 情绪分析 Agent (可选，不传则自动创建)
-        llm: LLM 实例 (可选，不传则使用默认配置)
+        llm: 协调员使用的 LLM (可选，不传则使用默认配置)
+        sub_llm: 子 Agent 使用的 LLM (可选)。不传时若设置了环境变量
+            LLM_SUB_MODEL_ID 则用该模型创建，否则与协调员共用 llm。
+            推荐子 Agent 用小模型 (如 Qwen2.5-7B)、协调员用大模型，
+            降低单次分析的 Token 成本
         tool_counter: 可选的 evaluation.ToolCallCounter，
             自动创建子 Agent 时为其工具挂上调用统计 (用于考核)
     """
     if llm is None:
         llm = HelloAgentsLLM()
+    sub_llm = _resolve_sub_llm(llm, sub_llm)
 
     # 如果未提供子 Agent，则自动创建
     if technical_agent is None:
         from .technical_agent import create_technical_agent
-        technical_agent = create_technical_agent(llm, tool_counter=tool_counter)
+        technical_agent = create_technical_agent(sub_llm, tool_counter=tool_counter)
 
     if onchain_agent is None:
         from .onchain_agent import create_onchain_agent
-        onchain_agent = create_onchain_agent(llm, tool_counter=tool_counter)
+        onchain_agent = create_onchain_agent(sub_llm, tool_counter=tool_counter)
 
     if sentiment_agent is None:
         from .sentiment_agent import create_sentiment_agent
-        sentiment_agent = create_sentiment_agent(llm, tool_counter=tool_counter)
+        sentiment_agent = create_sentiment_agent(sub_llm, tool_counter=tool_counter)
 
     # 创建工具注册表，将子 Agent 包装为工具
     # run_full_analysis 并行调用三位分析师 (综合分析场景)
